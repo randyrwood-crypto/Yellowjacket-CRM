@@ -289,14 +289,19 @@
       html += '<div class="panel"><h2 class="panel-title">Pipeline by Stage</h2>' + barRows(stats.byStage, 'stage') + '</div>';
 
       if (isAdmin() && stats.bySalesman.length) {
-        html += '<div class="panel"><h2 class="panel-title">Performance by Salesman</h2>' + barRows(stats.bySalesman, 'name') + '</div>';
+        html += '<div class="panel"><h2 class="panel-title">Performance by Salesman</h2>' + barRows(stats.bySalesman, 'name', { linkKey: 'id' }) + '</div>';
       }
 
       done(html);
     }).catch(function (err) { done(errorState(err)); });
   }
 
-  function barRows(rows, labelKey) {
+  // `opts.linkKey`, when given, turns each row's label into a button that
+  // jumps straight to that salesman's panel on the By Salesman tab (used
+  // only for the admin Dashboard's "Performance by Salesman" panel — see
+  // the data-goto-salesman handler in wireView).
+  function barRows(rows, labelKey, opts) {
+    opts = opts || {};
     if (!rows.length) return '<p class="empty-state" style="padding:24px 0">No data yet this month.</p>';
     var max = Math.max.apply(null, rows.map(function (r) { return Number(r.value || r.n || 0); }).concat([1]));
     return '<div class="bar-rows">' + rows.map(function (r) {
@@ -304,8 +309,11 @@
       var count = r.n !== undefined ? r.n : '';
       var pct = Math.round((Number(r.value || r.n || 0) / max) * 100);
       var color = STAGE_VAR[r[labelKey]] || '--steel';
+      var labelHtml = opts.linkKey
+        ? '<button type="button" class="bar-row-link" data-goto-salesman="' + esc(r[opts.linkKey]) + '">' + esc(r[labelKey]) + '</button>'
+        : esc(r[labelKey]);
       return '<div class="bar-row">' +
-        '<div class="bar-row-label"><span class="sq-dot" style="background:var(' + color + ')"></span>' + esc(r[labelKey]) + '</div>' +
+        '<div class="bar-row-label"><span class="sq-dot" style="background:var(' + color + ')"></span>' + labelHtml + '</div>' +
         '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%;background:var(' + color + ')"></div></div>' +
         '<div class="bar-row-value">' + (r.value !== undefined ? fmtMoney(r.value) : count) + (r.n !== undefined && r.value !== undefined ? ' · ' + r.n : '') + '</div>' +
         '</div>';
@@ -799,7 +807,8 @@
             }).join('') + '</tbody></table></div>';
         }
 
-        return '<div class="panel" style="margin-bottom:var(--sp-5)">' +
+        var isHighlighted = currentView.highlightSalesmanId !== undefined && String(currentView.highlightSalesmanId) === String(s.id);
+        return '<div class="panel' + (isHighlighted ? ' panel-highlight' : '') + '" id="bs-panel-' + s.id + '" style="margin-bottom:var(--sp-5)">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:var(--sp-4)"><h2 class="panel-title" style="margin:0">' + esc(s.name) + '</h2></div>' +
           '<div class="hl-bar" style="margin-bottom:var(--sp-4)">' +
           '<div class="hl-seg"><div class="hl-label">Accounts</div><div class="hl-value">' + theirLeads.length + '</div></div>' +
@@ -1443,6 +1452,24 @@
     if (qSalesmanArchive) qSalesmanArchive.addEventListener('change', function () { salesmanFilter = qSalesmanArchive.value; render(); });
     var bsPeriod = document.getElementById('bs-period');
     if (bsPeriod) bsPeriod.addEventListener('change', function () { bySalesmanPeriod = bsPeriod.value; render(); });
+
+    // Dashboard "Performance by Salesman" names (admin only) — jump to that
+    // salesman's panel on the By Salesman tab. Dashboard stats are always
+    // the current month, so force that month here too, otherwise an admin
+    // who'd previously switched By Salesman to a past month would land on
+    // the wrong month with nothing to highlight.
+    document.querySelectorAll('[data-goto-salesman]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        bySalesmanPeriod = currentPeriodClient();
+        route('bySalesman', { highlightSalesmanId: btn.getAttribute('data-goto-salesman') });
+      });
+    });
+    // Land on that salesman's panel once the By Salesman view has painted.
+    if (currentView.view === 'bySalesman' && currentView.highlightSalesmanId) {
+      var hlPanel = document.getElementById('bs-panel-' + currentView.highlightSalesmanId);
+      if (hlPanel) hlPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }
 
   function doLogin(name, password) {
