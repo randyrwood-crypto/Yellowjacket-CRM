@@ -59,11 +59,13 @@ router.get('/', async (req, res, next) => {
 
     let bySalesman = [];
     if (isAdmin(req)) {
+      // users.id is included so the Dashboard can link each salesman's name
+      // straight to their panel on the By Salesman tab.
       const bySalesmanResult = await pool.query(
-        `SELECT users.name, count(leads.*)::int AS n, coalesce(sum(leads.deal_value),0)::numeric AS value
+        `SELECT users.id, users.name, count(leads.*)::int AS n, coalesce(sum(leads.deal_value),0)::numeric AS value
          FROM users LEFT JOIN leads ON leads.salesman_id = users.id AND leads.period = $1
          WHERE users.role = 'salesman'
-         GROUP BY users.name ORDER BY value DESC`,
+         GROUP BY users.id, users.name ORDER BY value DESC`,
         [currentPeriod()]
       );
       bySalesman = bySalesmanResult.rows;
