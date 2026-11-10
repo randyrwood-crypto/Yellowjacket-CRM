@@ -131,6 +131,9 @@ textarea{min-height:90px;resize:vertical}
 .bar-track{height:7px;background:var(--line-soft);border-radius:2px;overflow:hidden}
 .bar-fill{height:100%;border-radius:2px}
 .bar-row-value{font-size:12px;font-variant-numeric:tabular-nums;text-align:right;font-weight:600}
+.bar-row-link{all:unset;cursor:pointer;font:inherit;font-weight:inherit;color:inherit;text-decoration:underline;text-decoration-color:transparent;transition:text-decoration-color .15s ease}
+.bar-row-link:hover,.bar-row-link:focus-visible{text-decoration-color:currentColor}
+.panel-highlight{outline:2px solid var(--yellow-deep);outline-offset:3px}
 
 .report{max-width:760px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-lg);padding:var(--sp-6);box-shadow:0 1px 2px var(--shadow)}
 .report-toolbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--sp-5);gap:var(--sp-3);flex-wrap:wrap}
