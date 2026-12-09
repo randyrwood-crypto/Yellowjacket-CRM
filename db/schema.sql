@@ -159,6 +159,29 @@ UPDATE lost_opportunities SET period = to_char(now(), 'YYYY-MM') WHERE period IS
 ALTER TABLE lost_opportunities ALTER COLUMN period SET NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_lost_period ON lost_opportunities(period);
 
+-- Links a lead to the Lost Opportunity record that was automatically
+-- created from it once its stage became "Lost" (see routes/leads.js'
+-- syncLostOpportunity) — keeps the two in sync while the lead stays Lost,
+-- and prevents a duplicate record from being created if it's toggled to
+-- Lost more than once. Cleared (not the Lost Opportunity row itself) if
+-- the lead's stage is later changed away from Lost, so the historical
+-- record stays on file but a future return to Lost logs a fresh one.
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS lost_opportunity_id INTEGER REFERENCES lost_opportunities(id);
+
+-- A dated, append-only notes log per lead/opportunity — kept separate
+-- from leads.notes (that single field remains the lead's original note
+-- from when it was created). Additional notes are logged here over time
+-- and shown newest-to-oldest, the same history pattern lead_wins already
+-- uses for "Log A Win".
+CREATE TABLE IF NOT EXISTS lead_notes (
+  id          SERIAL PRIMARY KEY,
+  lead_id     INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+  salesman_id INTEGER NOT NULL REFERENCES users(id),
+  note        TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_lead_notes_lead ON lead_notes(lead_id);
+
 -- A "win" is a dollar amount a salesman logs against a lead — it does NOT
 -- change the lead's stage, so partial wins can be logged over time on a
 -- deal that's still open (e.g. a customer commits to part of the work now,
