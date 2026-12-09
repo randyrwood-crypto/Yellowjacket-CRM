@@ -63,6 +63,7 @@ const SELECT_COLS = `
   leads.site, leads.county, leads.location, leads.service_type, leads.stage,
   leads.deal_value, leads.salesman_id, users.name AS salesman_name,
   leads.last_contact, leads.next_follow_up, leads.notes, leads.period,
+  leads.lost_opportunity_id,
   leads.created_at, leads.updated_at,
   COALESCE((SELECT sum(amount) FROM lead_wins WHERE lead_wins.lead_id = leads.id), 0) AS won_to_date
 `;
@@ -183,7 +184,7 @@ router.get('/export/pdf', async (req, res, next) => {
     doc.moveDown(1);
     doc.fillColor('#000');
     drawHeader();
-
+    
     let totalDealValue = 0;
     let totalWon = 0;
     leads.forEach((l) => {
@@ -313,6 +314,42 @@ router.delete('/:id/wins/:winId', async (req, res, next) => {
   }
 });
 
+// Keeps a Lost Opportunity record automatically in sync with a lead whose
+// stage is "Lost" — created once when a lead first becomes Lost (so no
+// manual duplicate data entry is needed), and kept up to date (company,
+// contact, service type, salesman, potential loss) for as long as the
+// lead stays Lost. If the lead's stage is later changed away from "Lost",
+// the Lost Opportunity record itself is left on file as a historical
+// record — only the lead's link to it is cleared, so a future return to
+// "Lost" logs a fresh record instead of resurrecting a stale one.
+async function syncLostOpportunity(lead) {
+  const serviceTypeText = Array.isArray(lead.service_type) ? lead.service_type.join(', ') : (lead.service_type || '');
+  if (lead.stage !== 'Lost') {
+    if (lead.lost_opportunity_id) {
+      await pool.query(`UPDATE leads SET lost_opportunity_id = NULL WHERE id = $1`, [lead.id]);
+    }
+    return;
+  }
+  if (lead.lost_opportunity_id) {
+    await pool.query(
+      `UPDATE lost_opportunities SET
+        company=$1, contact=$2, service_type=$3, potential_revenue_loss=$4, salesman_id=$5, updated_at=now()
+       WHERE id=$6`,
+      [lead.company, lead.contact || '', serviceTypeText, Number(lead.deal_value) || 0, lead.salesman_id, lead.lost_opportunity_id]
+    );
+    return;
+  }
+  const codeResult = await pool.query(`SELECT nextval('lost_code_seq') AS n`);
+  const lostCode = 'LO-' + String(codeResult.rows[0].n).padStart(4, '0');
+  const inserted = await pool.query(
+    `INSERT INTO lost_opportunities
+      (lost_code, company, contact, service_type, reason, potential_revenue_loss, salesman_id, notes, period)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+    [lostCode, lead.company, lead.contact || '', serviceTypeText, '', Number(lead.deal_value) || 0, lead.salesman_id, '', currentPeriod()]
+  );
+  await pool.query(`UPDATE leads SET lost_opportunity_id = $1 WHERE id = $2`, [inserted.rows[0].id, lead.id]);
+}
+
 function validateBody(body) {
   const errors = [];
   if (!body.account_name || !String(body.account_name).trim()) errors.push('Account name is required.');
@@ -374,7 +411,9 @@ router.post('/', async (req, res, next) => {
       ]
     );
     req.params.id = result.rows[0].id;
-    const lead = await getLeadOr404(req, res);
+    let lead = await getLeadOr404(req, res);
+    await syncLostOpportunity(lead);
+    lead = await getLeadOr404(req, res);
     res.status(201).json({ lead });
   } catch (err) {
     next(err);
@@ -422,8 +461,88 @@ router.put('/:id', async (req, res, next) => {
         req.params.id,
       ]
     );
+    let lead = await getLeadOr404(req, res);
+    await syncLostOpportunity(lead);
+    lead = await getLeadOr404(req, res);
+    res.json({ lead });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/leads/:id/roll — moves this lead into the current month
+// instead of leaving it to sit/age into Archive once the calendar month
+// advances past the period it was created in. An explicit, optional
+// action (nothing forces this) — the lead keeps its own history, it just
+// starts counting toward this month's Accounts/Dashboard stats again.
+router.post('/:id/roll', async (req, res, next) => {
+  try {
+    const existing = await getLeadOr404(req, res);
+    if (!existing) return;
+    if (!isAdmin(req) && existing.salesman_id !== req.session.user.id) {
+      return res.status(403).json({ error: 'not_your_lead' });
+    }
+    await pool.query(`UPDATE leads SET period = $1, updated_at = now() WHERE id = $2`, [currentPeriod(), req.params.id]);
     const lead = await getLeadOr404(req, res);
     res.json({ lead });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/leads/:id/notes — the full dated notes log for this lead, most
+// recent first. Separate from the single leads.notes field (that one
+// stays as the lead's original note) — see db/schema.sql's lead_notes.
+router.get('/:id/notes', async (req, res, next) => {
+  try {
+    const lead = await getLeadOr404(req, res);
+    if (!lead) return;
+    if (!isAdmin(req) && lead.salesman_id !== req.session.user.id) {
+      return res.status(403).json({ error: 'not_your_lead' });
+    }
+    const result = await pool.query(
+      `SELECT lead_notes.id, lead_notes.lead_id, lead_notes.note, lead_notes.salesman_id,
+              users.name AS salesman_name, lead_notes.created_at
+       FROM lead_notes JOIN users ON users.id = lead_notes.salesman_id
+       WHERE lead_id = $1 ORDER BY created_at DESC`,
+      [req.params.id]
+    );
+    res.json({ notes: result.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/leads/:id/notes — add a dated note to this lead's log.
+// Credited to whoever is logged in (admins may add notes on any lead).
+router.post('/:id/notes', async (req, res, next) => {
+  try {
+    const lead = await getLeadOr404(req, res);
+    if (!lead) return;
+    if (!isAdmin(req) && lead.salesman_id !== req.session.user.id) {
+      return res.status(403).json({ error: 'not_your_lead' });
+    }
+    const note = String((req.body || {}).note || '').trim();
+    if (!note) {
+      return res.status(400).json({ error: 'validation', details: ['Enter a note.'] });
+    }
+    const result = await pool.query(
+      `INSERT INTO lead_notes (lead_id, salesman_id, note) VALUES ($1,$2,$3)
+       RETURNING id, lead_id, note, salesman_id, created_at`,
+      [req.params.id, req.session.user.id, note]
+    );
+    res.status(201).json({ note: { ...result.rows[0], salesman_name: req.session.user.name } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/leads/:id/notes/:noteId — admin only, to correct a mistaken entry.
+router.delete('/:id/notes/:noteId', async (req, res, next) => {
+  try {
+    if (!isAdmin(req)) return res.status(403).json({ error: 'admin_required' });
+    await pool.query(`DELETE FROM lead_notes WHERE id = $1 AND lead_id = $2`, [req.params.noteId, req.params.id]);
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }
