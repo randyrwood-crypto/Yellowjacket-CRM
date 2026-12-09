@@ -151,7 +151,7 @@
       wireView();
     };
 
-    switch (currentView.view) {
+switch (currentView.view) {
       case 'dashboard': renderDashboard(done); break;
       case 'accounts': renderAccountsView(done); break;
       case 'form': renderFormView(currentView.id, done); break;
@@ -295,7 +295,7 @@
       done(html);
     }).catch(function (err) { done(errorState(err)); });
   }
-
+  
   // `opts.linkKey`, when given, turns each row's label into a button that
   // jumps straight to that salesman's panel on the By Salesman tab (used
   // only for the admin Dashboard's "Performance by Salesman" panel — see
@@ -618,14 +618,17 @@
 
   function renderReportView(id, done) {
     currentReportLeadId = id;
-    Promise.all([api('GET', '/api/leads/' + id), api('GET', '/api/leads/' + id + '/wins')]).then(function (results) {
+    Promise.all([api('GET', '/api/leads/' + id), api('GET', '/api/leads/' + id + '/wins'), api('GET', '/api/leads/' + id + '/notes')]).then(function (results) {
       var l = results[0].lead;
       var wins = results[1].wins;
+      var leadNotes = results[2].notes;
       var canEdit = isAdmin() || l.salesman_id === currentUser.id;
       var od = isOverdue(l);
+      var isPastPeriod = l.period !== currentPeriodClient();
       var html = '<div class="report-toolbar">' +
         '<button class="btn btn-ghost" data-nav="accounts">← Back to Accounts</button>' +
         '<div style="display:flex;gap:10px">' +
+        (canEdit && isPastPeriod ? '<button class="btn btn-ghost" id="btn-roll-lead" data-roll-lead="' + l.id + '">↻ Roll to Current Month</button>' : '') +
         (canEdit ? '<button class="btn btn-ghost" data-nav="form" data-edit-id="' + l.id + '">Edit</button>' : '') +
         (isAdmin() ? '<button class="btn btn-ghost" data-delete-lead="' + l.id + '" data-after="accounts">Delete</button>' : '') +
         '<button class="btn btn-primary" id="btn-print">⎙ Print</button>' +
@@ -635,13 +638,39 @@
         '<h1 class="report-title">' + esc(l.company || 'Untitled Account') + '</h1>' +
         '<div class="report-status-row">' + stageChip(l.stage) + '<span class="report-value">' + fmtMoney(l.deal_value) + ' deal value</span>' +
         '<span class="chip" style="color:var(--stage-won);border-color:var(--stage-won)">' + fmtMoney(l.won_to_date) + ' won to date</span>' +
-        (od ? '<span class="chip" style="color:var(--overdue);border-color:var(--overdue)">Follow-up overdue</span>' : '') + '</div>' +
+        (od ? '<span class="chip" style="color:var(--overdue);border-color:var(--overdue)">Follow-up overdue</span>' : '') +
+        (isPastPeriod ? '<span class="chip">Archived · ' + esc(monthLabel(l.period)) + '</span>' : '') + '</div>' +
         '<div class="report-grid">' +
         rg('Contact', l.contact) + rg('Phone', l.phone) + rg('Email', l.email) + rg('Salesman', l.salesman_name) +
         rg('Lease / Well / Site', l.site) + rg('County / Basin', l.county) + rg('Location / Address', l.location) + rg('Service Type', svcList(l.service_type)) +
         rg('Last Contact', l.last_contact ? fmtDate(l.last_contact) : '') + rg('Next Follow-Up', l.next_follow_up ? fmtDate(l.next_follow_up) : '') +
         '</div>' +
         '<div class="rg-item"><label>Notes</label><div class="report-notes">' + (l.notes ? esc(l.notes) : '<span class="empty">No notes on file.</span>') + '</div></div>';
+
+      if (l.stage === 'Lost' && l.lost_opportunity_id) {
+        html += '<div class="rg-item"><label>Lost Opportunity</label><div class="report-notes">This lead’s stage is Lost — it’s automatically recorded on the Lost Opportunities tab. ' +
+          '<button class="btn btn-ghost btn-sm" data-open-lost-report="' + l.lost_opportunity_id + '">View Lost Opportunity Record</button></div></div>';
+      }
+
+      if (canEdit) {
+        html += '<div class="rg-item"><label>Add A Note</label>' +
+          '<form id="note-form" style="display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap">' +
+          '<div class="field" style="flex:1 1 320px"><label>Note</label><textarea id="f-note-text" style="min-height:60px"></textarea></div>' +
+          '<div class="field" style="flex:0"><button type="submit" class="btn btn-primary">+ Add Note</button></div>' +
+          '</form><div id="note-form-error"></div></div>';
+      }
+      html += '<div class="rg-item"><label>Additional Notes</label>';
+      if (!leadNotes.length) {
+        html += '<div class="report-notes"><span class="empty">No additional notes yet.</span></div>';
+      } else {
+        html += '<div class="table-wrap"><table><thead><tr><th>Date</th><th>By</th><th>Note</th>' + (isAdmin() ? '<th></th>' : '') + '</tr></thead><tbody>' +
+          leadNotes.map(function (n) {
+            return '<tr><td>' + esc(fmtDateTime(n.created_at)) + '</td><td>' + esc(n.salesman_name) + '</td><td>' + esc(n.note) + '</td>' +
+              (isAdmin() ? '<td style="text-align:right"><button class="icon-btn" title="Delete" data-delete-note="' + n.id + '">✕</button></td>' : '') +
+              '</tr>';
+          }).join('') + '</tbody></table></div>';
+      }
+      html += '</div>';
 
       if (canEdit) {
         html += '<div class="rg-item"><label>Log A Win</label>' +
@@ -687,6 +716,29 @@
     });
   }
 
+  function submitNoteForm(e) {
+    e.preventDefault();
+    var note = val('f-note-text');
+    var errEl = document.getElementById('note-form-error');
+    if (!note) {
+      errEl.innerHTML = '<p class="form-error">Enter a note.</p>';
+      return;
+    }
+    api('POST', '/api/leads/' + currentReportLeadId + '/notes', { note: note }).then(function () {
+      toast('Note added.');
+      route('report', { id: currentReportLeadId });
+    }).catch(function (err) {
+      errEl.innerHTML = '<p class="form-error">' + esc((err.details && err.details[0]) || 'Could not save.') + '</p>';
+    });
+  }
+  function rollLeadToCurrentMonth(id) {
+    api('POST', '/api/leads/' + id + '/roll').then(function () {
+      toast('Lead rolled to the current month.');
+      accountLeadsCache = {};
+      route(currentView.view, currentView); // refresh wherever this was clicked from (report, or an archive month list)
+    }).catch(function () { toast('Could not roll this lead over.', true); });
+  }
+
   /* ---------------- archive ---------------- */
   function renderArchiveView(done) {
     Promise.all([
@@ -727,8 +779,12 @@
       } else {
         html += '<div class="table-wrap"><table><thead><tr><th>Lead ID</th><th>Company</th><th>Stage</th><th>Deal Value</th><th>Salesman</th><th></th></tr></thead><tbody>' +
           leads.map(function (l) {
+            var canRoll = isAdmin() || l.salesman_id === currentUser.id;
             return '<tr><td>' + esc(l.lead_code) + '</td><td>' + esc(l.company) + '</td><td>' + stageChip(l.stage) + '</td><td class="money">' + fmtMoney(l.deal_value) + '</td><td>' + esc(l.salesman_name) + '</td>' +
-              '<td style="text-align:right"><button class="icon-btn" title="View" data-open-report="' + l.id + '">⊙</button></td></tr>';
+              '<td style="text-align:right"><div class="row-actions">' +
+              (canRoll ? '<button class="btn btn-ghost btn-sm" title="Move to current month" data-roll-lead="' + l.id + '">↻ Roll Over</button>' : '') +
+              '<button class="icon-btn" title="View" data-open-report="' + l.id + '">⊙</button>' +
+              '</div></td></tr>';
           }).join('') + '</tbody></table></div>';
       }
 
@@ -1239,6 +1295,33 @@
           accountLeadsCache = {};
           route('report', { id: currentReportLeadId });
         }).catch(function () { toast('Could not delete.', true); });
+      });
+    });
+
+    var noteForm = document.getElementById('note-form');
+    if (noteForm) noteForm.addEventListener('submit', submitNoteForm);
+    document.querySelectorAll('[data-delete-note]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-delete-note');
+        var key = 'note-' + id;
+        if (deleteArmed !== key) {
+          deleteArmed = key;
+          btn.textContent = '✕';
+          btn.title = 'Confirm delete?';
+          setTimeout(function () { if (deleteArmed === key) deleteArmed = null; }, 4000);
+          return;
+        }
+        deleteArmed = null;
+        api('DELETE', '/api/leads/' + currentReportLeadId + '/notes/' + id).then(function () {
+          toast('Note removed.');
+          route('report', { id: currentReportLeadId });
+        }).catch(function () { toast('Could not delete.', true); });
+      });
+    });
+    document.querySelectorAll('[data-roll-lead]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        rollLeadToCurrentMonth(btn.getAttribute('data-roll-lead'));
       });
     });
 
