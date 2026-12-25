@@ -65,8 +65,23 @@ const loginLimiter = rateLimit({
   limit: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  handler: (req, res) => res.status(429).json({ error: 'rate_limited' }),
 });
 app.use('/api/auth/login', loginLimiter);
+
+// General API ceiling — well above anything a real user triggers (the
+// busiest normal client call is the notification-count poll every 25s),
+// but it caps a compromised session, a stuck retry loop, or a scraping
+// script from hammering the database. Login keeps its own tighter limit
+// above this one.
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => res.status(429).json({ error: 'rate_limited' }),
+});
+app.use('/api', apiLimiter);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/leads', leadsRoutes);
@@ -95,8 +110,13 @@ if (!process.env.SESSION_SECRET) {
   process.exit(1);
 }
 
-app.listen(PORT, () => {
-  console.log(`Yellowjacket Sales CRM listening on port ${PORT}`);
-});
+// Only bind a port when this file is run directly (`npm start` / `node
+// server.js`) — not when it's `require()`'d, which is how the test suite
+// loads it (via supertest, against the exported app, no real socket).
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Yellowjacket Sales CRM listening on port ${PORT}`);
+  });
+}
 
 module.exports = app;
