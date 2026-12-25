@@ -12,6 +12,9 @@
   var currentView = { view: 'login' };
   var tableFilter = { q: '' }; // Accounts search box
   var salesmanFilter = ''; // admin-only, shared across Accounts / Lost Opportunities / Archive
+  var leadsFilter = { q: '', stage: '', overdueOnly: false }; // Leads view's own toolbar state
+  var leadsViewMode = 'table'; // 'table' | 'board' — the Leads view's display toggle
+  var leadsSort = { key: 'next_follow_up', dir: 'asc' };
   var bySalesmanPeriod = ''; // admin-only; '' means "not picked yet" — defaults to the current month on first render
   var loginMode = 'salesman';
   var loginError = '';
@@ -24,7 +27,7 @@
   var lastAccountsList = []; // most recently fetched Accounts rows (for the edit modal to read from)
   var lastAccountNames = []; // most recently fetched account name list (for the Add/Edit Lead hint)
   var lastAssignmentsList = []; // most recently fetched Assigned rows (for the edit form to read from)
-  var notifications = []; // the most recently opened batch of notifications (deleted server-side on fetch)
+  var notifications = []; // last 50 notifications (history — kept server-side, not deleted on fetch)
   var notifCount = 0; // badge count, kept current by pollNotifCount()
   var notifPanelOpen = false;
   var notifPollTimer = null;
@@ -39,6 +42,103 @@
     return String(s).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
+  }
+  // Plain-JS Levenshtein distance, used only for the account-name
+  // near-duplicate nudge below — no server round-trip needed since
+  // lastAccountNames is already loaded for the datalist.
+  function levenshtein(a, b) {
+    var m = a.length, n = b.length;
+    if (!m) return n;
+    if (!n) return m;
+    var prev = [];
+    for (var j = 0; j <= n; j++) prev[j] = j;
+    for (var i = 1; i <= m; i++) {
+      var row = [i];
+      for (j = 1; j <= n; j++) {
+        row[j] = a[i - 1] === b[j - 1] ? prev[j - 1] : 1 + Math.min(prev[j - 1], prev[j], row[j - 1]);
+      }
+      prev = row;
+    }
+    return prev[n];
+  }
+  // Strips common corporate suffixes/punctuation so "Acme Oilfield" and
+  // "Acme Oilfield Services, LLC" compare on their meaningful part.
+  function normalizeAccountName(name) {
+    return String(name || '')
+      .toLowerCase()
+      .replace(/[.,]/g, '')
+      .replace(/\b(llc|inc|incorporated|corp|corporation|co|company|ltd|lp|llp)\b/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  // 0..1 similarity score blending edit distance with a substring bonus —
+  // the most common near-duplicate is one name being a trimmed/expanded
+  // version of the other (e.g. "Services" dropped from an existing name).
+  function nameSimilarity(a, b) {
+    var na = normalizeAccountName(a), nb = normalizeAccountName(b);
+    if (!na || !nb) return 0;
+    if (na === nb) return 1;
+    var maxLen = Math.max(na.length, nb.length);
+    var editSim = 1 - levenshtein(na, nb) / maxLen;
+    var substringBonus = (na.indexOf(nb) !== -1 || nb.indexOf(na) !== -1) ? 0.15 : 0;
+    return Math.min(1, editSim + substringBonus);
+  }
+  // Top near-duplicate matches for `query` against already-loaded account
+  // names — never the exact (normalized) match, since that's just "this
+  // lead/assignment will attach to the existing account" (handled by the
+  // separate exact-match hint), only "close, but maybe not the same".
+  function similarAccounts(query, accounts) {
+    var nq = normalizeAccountName(query);
+    if (!nq || nq.length < 3) return [];
+    return accounts
+      .map(function (a) { return { id: a.id, name: a.name, score: nameSimilarity(query, a.name) }; })
+      .filter(function (a) { return normalizeAccountName(a.name) !== nq && a.score >= 0.72; })
+      .sort(function (a, b) { return b.score - a.score; })
+      .slice(0, 3);
+  }
+  // Wires the "pick an existing account vs. create a new one" hint under
+  // an account-name field (shared by the lead form and the assignment
+  // form). Also surfaces a near-duplicate nudge — e.g. typing "Acme
+  // Oilfield" when "Acme Oilfield Services" is already on file — with a
+  // one-click "Use this" that swaps the field to the existing name.
+  // Never blocks typing or submission; it's a nudge, not a gate.
+  function wireAccountHint(inputId, hintId, kind) {
+    var field = document.getElementById(inputId);
+    var hint = document.getElementById(hintId);
+    if (!field || !hint) return;
+    var itemNoun = kind === 'lead' ? 'lead' : 'assignment';
+    function render() {
+      var v = field.value.trim();
+      if (!v) {
+        hint.innerHTML = 'Pick an existing account, or type a new company name to create one.';
+        hint.className = 'hint';
+        return;
+      }
+      var match = lastAccountNames.filter(function (a) { return a.name.toLowerCase() === v.toLowerCase(); })[0];
+      if (match) {
+        hint.innerHTML = 'Matches existing account — this ' + itemNoun + ' will be added under ' + esc(match.name) + '.';
+        hint.className = 'hint';
+        return;
+      }
+      var suggestions = similarAccounts(v, lastAccountNames);
+      if (suggestions.length) {
+        hint.innerHTML = 'New account "' + esc(v) + '" will be created. Did you mean an existing account? ' +
+          suggestions.map(function (s) {
+            return '<button type="button" class="hint-suggestion" data-use-account="' + esc(s.name) + '">' + esc(s.name) + '</button>';
+          }).join(' ');
+        hint.className = 'hint new';
+        hint.querySelectorAll('[data-use-account]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            field.value = btn.getAttribute('data-use-account');
+            render();
+          });
+        });
+      } else {
+        hint.textContent = 'New account "' + v + '" will be created.';
+        hint.className = 'hint new';
+      }
+    }
+    field.addEventListener('input', render);
   }
   function fmtMoney(n) {
     n = Number(n) || 0;
@@ -153,6 +253,7 @@
 
 switch (currentView.view) {
       case 'dashboard': renderDashboard(done); break;
+      case 'leads': renderLeadsView(done); break;
       case 'accounts': renderAccountsView(done); break;
       case 'form': renderFormView(currentView.id, done); break;
       case 'report': renderReportView(currentView.id, done); break;
@@ -182,6 +283,7 @@ switch (currentView.view) {
   function renderRail() {
     var items = [
       { id: 'dashboard', label: 'Dashboard' },
+      { id: 'leads', label: 'Leads' },
       { id: 'accounts', label: 'Accounts' },
       { id: 'assigned', label: 'Assigned' },
       { id: 'archive', label: 'Archive' },
@@ -218,18 +320,20 @@ switch (currentView.view) {
     );
   }
 
-  // The notification bell's dropdown. Opening it fetches AND deletes the
-  // current user's notifications server-side in one call — see
-  // routes/notifications.js — so `notifications` here is simply the last
-  // batch handed back, held in memory just long enough to render it.
+  // The notification bell's dropdown. Opening it fetches the current
+  // user's last 50 notifications (history, not a one-time reveal — see
+  // routes/notifications.js) and marks whatever was unread as read in
+  // that same call. just_read marks exactly the ones that transition
+  // just now, so they still stand out once, bolded, before fading to
+  // normal on the next open.
   function notifPanelHtml() {
     if (!notifPanelOpen) return '';
     var items = notifications.length
       ? notifications.map(function (n) {
-          return '<button type="button" class="notif-item" data-open-notif="' + (n.assignment_id || '') + '">' +
+          return '<button type="button" class="notif-item' + (n.just_read ? ' notif-unread' : '') + '" data-open-notif="' + (n.assignment_id || '') + '">' +
             esc(n.message) + '<span class="notif-time">' + fmtDateTime(n.created_at) + '</span></button>';
         }).join('')
-      : '<div class="notif-empty">No new notifications.</div>';
+      : '<div class="notif-empty">No notifications yet.</div>';
     return '<div class="notif-overlay" id="notif-overlay"></div>' +
       '<div class="notif-panel"><div class="notif-panel-head">Notifications</div>' + items + '</div>';
   }
@@ -273,7 +377,14 @@ switch (currentView.view) {
 
   /* ---------------- dashboard ---------------- */
   function renderDashboard(done) {
-    api('GET', '/api/stats').then(function (stats) {
+    Promise.all([
+      api('GET', '/api/stats'),
+      isAdmin() ? api('GET', '/api/stats/trend?months=6').catch(function () { return { trend: [] }; }) : Promise.resolve({ trend: [] }),
+      api('GET', '/api/leads').catch(function () { return { leads: [] }; }),
+    ]).then(function (results) {
+      var stats = results[0];
+      var trend = results[1].trend;
+      var leads = results[2].leads;
       var html = '<div class="view-head"><div>' +
         '<p class="view-kicker">' + esc(monthLabel(stats.currentPeriod)) + '</p>' +
         '<h1 class="view-title">Dashboard</h1>' +
@@ -285,6 +396,12 @@ switch (currentView.view) {
         '<div class="hl-seg"><div class="hl-label">Won This Month</div><div class="hl-value" style="color:var(--stage-won)">' + fmtMoney(stats.wonTotal) + '</div></div>' +
         '<div class="hl-seg"><div class="hl-label">Overdue Follow-Ups</div><div class="hl-value">' + stats.overdueCount + '</div></div>' +
         '</div>';
+
+      html += followUpsWidgetHtml(leads);
+
+      if (isAdmin() && trend.length) {
+        html += '<div class="panel"><h2 class="panel-title">Pipeline Trend — Last 6 Months</h2>' + trendChartHtml(trend) + '</div>';
+      }
 
       html += '<div class="panel"><h2 class="panel-title">Pipeline by Stage</h2>' + barRows(stats.byStage, 'stage') + '</div>';
 
@@ -320,6 +437,159 @@ switch (currentView.view) {
     }).join('') + '</div>';
   }
 
+  // Dashboard worklist: the next 8 follow-ups due (overdue first, then
+  // soonest upcoming), instead of just the overdue *count* stats already
+  // shows above — a salesman gets their own list; an admin, viewing every
+  // lead unscoped, gets the whole team's (so it's titled and columned
+  // differently, same admin/salesman split as "Performance by Salesman").
+  function followUpsWidgetHtml(leads) {
+    var due = leads
+      .filter(function (l) { return l.next_follow_up && l.stage !== 'Won' && l.stage !== 'Lost'; })
+      .sort(function (a, b) { return a.next_follow_up < b.next_follow_up ? -1 : a.next_follow_up > b.next_follow_up ? 1 : 0; })
+      .slice(0, 8);
+    var title = isAdmin() ? 'Follow-Ups Due — Whole Team' : 'My Follow-Ups';
+    if (!due.length) {
+      return '<div class="panel"><h2 class="panel-title">' + title + '</h2>' +
+        '<p class="empty-state" style="padding:16px 0">Nothing due — you\'re caught up.</p></div>';
+    }
+    return '<div class="panel"><h2 class="panel-title">' + title + '</h2><div class="followup-rows">' +
+      due.map(function (l) {
+        var od = isOverdue(l);
+        return '<button type="button" class="followup-row' + (od ? ' followup-overdue' : '') + '" data-open-report="' + l.id + '">' +
+          '<span class="followup-date">' + (od ? '⚠ ' : '') + String(l.next_follow_up).slice(0, 10) + '</span>' +
+          '<span class="followup-company">' + esc(l.company || 'Untitled Account') + '</span>' +
+          (isAdmin() ? '<span class="followup-salesman">' + esc(l.salesman_name) + '</span>' : '') +
+          stageChip(l.stage) +
+          '</button>';
+      }).join('') + '</div></div>';
+  }
+
+  // Pipeline-value / won-total trend line chart (last N months, from
+  // GET /api/stats/trend). A self-contained inline SVG + hover layer —
+  // no charting library, same approach as the rest of this app. Two
+  // series, same unit (dollars) — one axis, direct end-labels instead of
+  // a legend (see the dataviz guidance this was built against).
+  var trendChartData = [];
+  function trendChartHtml(trend) {
+    trendChartData = trend;
+    if (!trend.length) return '<p class="empty-state" style="padding:24px 0">Not enough history yet.</p>';
+    var W = 760, H = 230, padL = 54, padR = 86, padT = 16, padB = 28;
+    var plotW = W - padL - padR, plotH = H - padT - padB;
+    var maxVal = Math.max.apply(null, trend.map(function (t) { return Math.max(t.pipelineValue, t.wonTotal); }).concat([1]));
+    // Round the axis top to a clean step (1/2/2.5/5/10 x a power of ten)
+    // above the data, rather than the nearest power of 10 outright, which
+    // can otherwise leave well over half the chart empty.
+    var steps = [1, 2, 2.5, 5, 10];
+    var rawStep = maxVal / 4;
+    var mag = Math.pow(10, Math.floor(Math.log10(rawStep || 1)));
+    var niceStep = steps.map(function (s) { return s * mag; }).find(function (s) { return s >= rawStep; }) || mag * 10;
+    var niceMax = niceStep * 4;
+
+    function x(i) { return padL + (trend.length === 1 ? plotW / 2 : (i / (trend.length - 1)) * plotW); }
+    function y(v) { return padT + plotH - (Math.min(v, niceMax) / niceMax) * plotH; }
+
+    var gridLines = '';
+    var axisLabels = '';
+    for (var g = 0; g <= 4; g++) {
+      var gy = padT + plotH - (g / 4) * plotH;
+      gridLines += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (padL + plotW) + '" y2="' + gy + '" class="trend-grid"/>';
+      axisLabels += '<text x="' + (padL - 10) + '" y="' + (gy + 4) + '" class="trend-axis-label" text-anchor="end">' + fmtMoneyCompact(niceStep * g) + '</text>';
+    }
+    var xLabels = trend.map(function (t, i) {
+      return '<text x="' + x(i) + '" y="' + (H - 6) + '" class="trend-axis-label" text-anchor="middle">' + esc(monthLabelShort(t.period)) + '</text>';
+    }).join('');
+
+    function seriesPath(key) {
+      return trend.map(function (t, i) { return (i === 0 ? 'M' : 'L') + x(i).toFixed(1) + ',' + y(t[key]).toFixed(1); }).join(' ');
+    }
+    // Both end markers together, not one at a time — when the two series
+    // end close together (a common case here: Won starts the month at $0
+    // and Pipeline can too), their labels collide if each is placed on
+    // its own dot. Past a threshold, nudge the labels apart (one above,
+    // one below) while the dots themselves stay at their true values —
+    // per the "don't stack colliding end-labels" rule.
+    function endMarkers(series) {
+      var last = trend[trend.length - 1];
+      var cx = x(trend.length - 1);
+      var points = series.map(function (s) { return { key: s.key, colorVar: s.colorVar, label: s.label, cy: y(last[s.key]), value: last[s.key] }; });
+      var collide = Math.abs(points[0].cy - points[1].cy) < 16;
+      if (collide) {
+        var midY = (points[0].cy + points[1].cy) / 2;
+        points[0].labelY = midY - 8;
+        points[1].labelY = midY + 12;
+      } else {
+        points.forEach(function (p) { p.labelY = p.cy + 4; });
+      }
+      return points.map(function (p) {
+        return '<circle cx="' + cx + '" cy="' + p.cy + '" r="4" fill="var(' + p.colorVar + ')" stroke="var(--card)" stroke-width="2"/>' +
+          '<text x="' + (cx + 8) + '" y="' + p.labelY + '" class="trend-end-label" fill="var(' + p.colorVar + ')">' + esc(p.label) + ' ' + fmtMoneyCompact(p.value) + '</text>';
+      }).join('');
+    }
+
+    var hitCols = trend.map(function (t, i) {
+      var cx = x(i);
+      return '<rect data-trend-i="' + i + '" x="' + (cx - (plotW / trend.length) / 2) + '" y="' + padT + '" width="' + (plotW / trend.length) + '" height="' + plotH + '" fill="transparent" class="trend-hit"/>';
+    }).join('');
+
+    return (
+      '<div class="trend-chart-wrap">' +
+      '<svg viewBox="0 0 ' + W + ' ' + H + '" class="trend-svg" id="trend-svg" preserveAspectRatio="xMidYMid meet">' +
+      gridLines + axisLabels + xLabels +
+      '<path d="' + seriesPath('pipelineValue') + '" fill="none" stroke="var(--stage-new)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>' +
+      '<path d="' + seriesPath('wonTotal') + '" fill="none" stroke="var(--stage-won)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>' +
+      endMarkers([
+        { key: 'pipelineValue', colorVar: '--stage-new', label: 'Pipeline' },
+        { key: 'wonTotal', colorVar: '--stage-won', label: 'Won' },
+      ]) +
+      '<line id="trend-crosshair" x1="0" y1="' + padT + '" x2="0" y2="' + (padT + plotH) + '" class="trend-crosshair" hidden/>' +
+      hitCols +
+      '</svg>' +
+      '<div class="trend-tooltip" id="trend-tooltip" hidden></div>' +
+      '</div>'
+    );
+  }
+  // Compact axis/label formatting ($4.2K / $1.1M) — full-precision values
+  // still live in the tooltip, per the "round axis, exact tooltip" rule.
+  function fmtMoneyCompact(n) {
+    n = Number(n) || 0;
+    if (Math.abs(n) >= 1000000) return '$' + (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (Math.abs(n) >= 1000) return '$' + (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
+    return '$' + Math.round(n);
+  }
+  function monthLabelShort(period) {
+    var parts = period.split('-');
+    var d = new Date(Number(parts[0]), Number(parts[1]) - 1, 1);
+    return d.toLocaleString('en-US', { month: 'short' });
+  }
+  function wireTrendChart() {
+    var svg = document.getElementById('trend-svg');
+    var tooltip = document.getElementById('trend-tooltip');
+    var crosshair = document.getElementById('trend-crosshair');
+    if (!svg || !tooltip) return;
+    svg.querySelectorAll('[data-trend-i]').forEach(function (rect) {
+      var i = Number(rect.getAttribute('data-trend-i'));
+      var t = trendChartData[i];
+      if (!t) return;
+      function show() {
+        var x = rect.getAttribute('x'), w = rect.getAttribute('width');
+        var cx = Number(x) + Number(w) / 2;
+        crosshair.setAttribute('x1', cx); crosshair.setAttribute('x2', cx);
+        crosshair.hidden = false;
+        tooltip.hidden = false;
+        tooltip.innerHTML = '<div class="trend-tooltip-period">' + esc(monthLabel(t.period)) + '</div>' +
+          '<div class="trend-tooltip-row"><span class="trend-tooltip-label"><span class="trend-tooltip-key" style="background:var(--stage-new)"></span>Pipeline Value</span><strong>' + fmtMoney(t.pipelineValue) + '</strong></div>' +
+          '<div class="trend-tooltip-row"><span class="trend-tooltip-label"><span class="trend-tooltip-key" style="background:var(--stage-won)"></span>Won Total</span><strong>' + fmtMoney(t.wonTotal) + '</strong></div>' +
+          '<div class="trend-tooltip-row trend-tooltip-sub">' + t.leadCount + ' lead' + (t.leadCount === 1 ? '' : 's') + ' created</div>';
+        var pct = (cx / 760) * 100;
+        tooltip.style.left = 'clamp(0px, ' + pct + '%, calc(100% - 180px))';
+      }
+      rect.addEventListener('pointerenter', show);
+      rect.addEventListener('pointermove', show);
+      rect.addEventListener('focus', show);
+    });
+    svg.addEventListener('pointerleave', function () { tooltip.hidden = true; crosshair.hidden = true; });
+  }
+
   function errorState(err) {
     if (err && err.status === 401) { currentUser = null; render(); return ''; }
     return '<div class="empty-state"><h3>Something went wrong</h3><p>' + esc((err && err.message) || 'Please try again.') + '</p></div>';
@@ -336,6 +606,149 @@ switch (currentView.view) {
       salesmen.map(function (u) {
         return '<option value="' + u.id + '"' + (String(salesmanFilter) === String(u.id) ? ' selected' : '') + '>' + esc(u.name) + '</option>';
       }).join('') + '</select>';
+  }
+
+  // The flat, current-month pipeline view — every lead in one sortable,
+  // filterable table (or, toggled, a drag-between-stages board) instead of
+  // nested a click deep inside each account on the Accounts page. Same
+  // current-period scope as Lost Opportunities (past months are Archive).
+  function renderLeadsView(done) {
+    var url = '/api/leads' + (salesmanFilter ? '?salesman_id=' + encodeURIComponent(salesmanFilter) : '');
+    Promise.all([api('GET', url), new Promise(function (resolve) { loadTeamIfAdmin(resolve); })]).then(function (results) {
+      var leads = results[0].leads;
+      var overdueCount = leads.filter(isOverdue).length;
+
+      var html = '<div class="view-head"><div><p class="view-kicker">' + leads.length + ' lead' + (leads.length === 1 ? '' : 's') + (overdueCount ? ' · ' + overdueCount + ' overdue' : '') + '</p>' +
+        '<h1 class="view-title">Leads</h1>' +
+        '<p class="view-sub">This month\'s full pipeline, one lead per row — or drag cards between stages on the board. Last month\'s leads are in Archive.</p></div>' +
+        '<div style="display:flex;gap:10px">' +
+        '<div class="seg-toggle"><button type="button" class="seg-btn' + (leadsViewMode === 'table' ? ' active' : '') + '" data-leads-mode="table">☰ Table</button>' +
+        '<button type="button" class="seg-btn' + (leadsViewMode === 'board' ? ' active' : '') + '" data-leads-mode="board">▦ Board</button></div>' +
+        '<button class="btn btn-primary" data-nav="form">+ New Lead</button></div></div>';
+
+      html += '<div class="toolbar">' +
+        '<div class="search"><input type="text" id="q-leads-search" placeholder="Search account or contact…" value="' + esc(leadsFilter.q) + '"></div>' +
+        '<select class="filter-sel" id="q-leads-stage"><option value="">All stages</option>' +
+        STAGES.map(function (s) { return '<option value="' + esc(s) + '"' + (leadsFilter.stage === s ? ' selected' : '') + '>' + esc(s) + '</option>'; }).join('') +
+        '</select>' +
+        '<label class="checkbox-opt"><input type="checkbox" id="q-leads-overdue"' + (leadsFilter.overdueOnly ? ' checked' : '') + '> Overdue only</label>' +
+        salesmanFilterHtml('q-leads-salesman') +
+        '</div>';
+
+      var rows = leads.filter(function (l) {
+        if (leadsFilter.stage && l.stage !== leadsFilter.stage) return false;
+        if (leadsFilter.overdueOnly && !isOverdue(l)) return false;
+        if (!leadsFilter.q) return true;
+        var hay = [l.company, l.contact].join(' ').toLowerCase();
+        return hay.indexOf(leadsFilter.q.toLowerCase()) !== -1;
+      });
+
+      if (!leads.length) {
+        html += '<div class="table-wrap"><div class="empty-state"><h3>No leads yet this month</h3><button class="btn btn-primary" data-nav="form">+ New Lead</button></div></div>';
+        return done(html);
+      }
+      if (!rows.length) {
+        html += '<div class="table-wrap"><div class="empty-state"><h3>No matches</h3><p>Try clearing a filter.</p></div></div>';
+        return done(html);
+      }
+
+      html += leadsViewMode === 'board' ? leadsBoardHtml(rows) : leadsTableHtml(rows);
+      done(html);
+    }).catch(function (err) { done(errorState(err)); });
+  }
+
+  var LEADS_SORT_COLS = {
+    company: function (l) { return (l.company || '').toLowerCase(); },
+    stage: function (l) { return STAGES.indexOf(l.stage); },
+    deal_value: function (l) { return Number(l.deal_value) || 0; },
+    next_follow_up: function (l) { return l.next_follow_up || '9999-99-99'; }, // unset sorts last, ascending
+    salesman_name: function (l) { return (l.salesman_name || '').toLowerCase(); },
+  };
+  function sortedLeads(rows) {
+    var keyFn = LEADS_SORT_COLS[leadsSort.key] || LEADS_SORT_COLS.next_follow_up;
+    var sorted = rows.slice().sort(function (a, b) {
+      var av = keyFn(a), bv = keyFn(b);
+      return av < bv ? -1 : av > bv ? 1 : 0;
+    });
+    if (leadsSort.dir === 'desc') sorted.reverse();
+    return sorted;
+  }
+  function sortHeader(label, key) {
+    var active = leadsSort.key === key;
+    var arrow = active ? (leadsSort.dir === 'asc' ? ' ↑' : ' ↓') : '';
+    return '<th><button type="button" class="th-sort-btn" data-leads-sort="' + key + '">' + esc(label) + arrow + '</button></th>';
+  }
+  function leadsTableHtml(rows) {
+    var sorted = sortedLeads(rows);
+    return '<div class="table-wrap"><table><thead><tr>' +
+      sortHeader('Account', 'company') + sortHeader('Stage', 'stage') + sortHeader('Deal Value', 'deal_value') +
+      (isAdmin() ? sortHeader('Salesman', 'salesman_name') : '') + sortHeader('Next Follow-Up', 'next_follow_up') +
+      '<th></th></tr></thead><tbody>' +
+      sorted.map(function (l) {
+        var od = isOverdue(l);
+        return '<tr' + (od ? ' class="row-overdue"' : '') + ' data-open-report="' + l.id + '" style="cursor:pointer">' +
+          '<td><div class="cell-company">' + esc(l.company || 'Untitled Account') + '</div><div class="cell-sub">' + esc(l.lead_code) + '</div></td>' +
+          '<td>' + stageChip(l.stage) + '</td>' +
+          '<td class="money">' + fmtMoney(l.deal_value) + '</td>' +
+          (isAdmin() ? '<td>' + esc(l.salesman_name) + '</td>' : '') +
+          '<td class="nowrap"' + (od ? ' style="color:var(--overdue);font-weight:700"' : '') + '>' + (l.next_follow_up ? String(l.next_follow_up).slice(0, 10) : '—') + (od ? ' ⚠' : '') + '</td>' +
+          '<td class="row-actions"><button class="icon-btn" title="Open" data-open-report="' + l.id + '">⊙</button></td>' +
+          '</tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+  function leadsBoardHtml(rows) {
+    return '<div class="board">' + STAGES.map(function (stage) {
+      var cards = rows.filter(function (l) { return l.stage === stage; });
+      var colValue = cards.reduce(function (a, l) { return a + Number(l.deal_value || 0); }, 0);
+      var colorVar = STAGE_VAR[stage] || '--steel';
+      return '<div class="board-col" data-stage-col="' + esc(stage) + '">' +
+        '<div class="board-col-head" style="border-top-color:var(' + colorVar + ')">' +
+        '<span>' + esc(stage) + '</span><span class="board-col-count">' + cards.length + '</span></div>' +
+        '<div class="board-col-total">' + fmtMoney(colValue) + '</div>' +
+        '<div class="board-col-body">' +
+        (cards.length ? cards.map(function (l) {
+          var od = isOverdue(l);
+          return '<div class="board-card' + (od ? ' board-card-overdue' : '') + '" draggable="true" data-card-id="' + l.id + '" data-open-report="' + l.id + '">' +
+            '<div class="board-card-name">' + esc(l.company || 'Untitled Account') + '</div>' +
+            '<div class="board-card-value">' + fmtMoney(l.deal_value) + '</div>' +
+            (isAdmin() ? '<div class="board-card-sub">' + esc(l.salesman_name) + '</div>' : '') +
+            (l.next_follow_up ? '<div class="board-card-sub' + (od ? ' board-card-overdue-text' : '') + '">' + (od ? '⚠ ' : '') + String(l.next_follow_up).slice(0, 10) + '</div>' : '') +
+            '</div>';
+        }).join('') : '<div class="board-col-empty">No leads</div>') +
+        '</div></div>';
+    }).join('') + '</div>';
+  }
+  // Drag-and-drop between board columns — plain HTML5 DnD, no library.
+  // Moving a card PUTs only the new stage (routes/leads.js' /:id/stage),
+  // never the full record, so nothing else on the lead is touched.
+  function wireLeadsBoard() {
+    var board = document.querySelector('.board');
+    if (!board) return;
+    var draggedId = null;
+    board.querySelectorAll('.board-card').forEach(function (card) {
+      card.addEventListener('dragstart', function (e) {
+        draggedId = card.getAttribute('data-card-id');
+        e.dataTransfer.effectAllowed = 'move';
+        card.classList.add('dragging');
+      });
+      card.addEventListener('dragend', function () { card.classList.remove('dragging'); });
+    });
+    board.querySelectorAll('.board-col').forEach(function (col) {
+      col.addEventListener('dragover', function (e) { e.preventDefault(); col.classList.add('board-col-dragover'); });
+      col.addEventListener('dragleave', function () { col.classList.remove('board-col-dragover'); });
+      col.addEventListener('drop', function (e) {
+        e.preventDefault();
+        col.classList.remove('board-col-dragover');
+        var newStage = col.getAttribute('data-stage-col');
+        if (!draggedId || !newStage) return;
+        api('PUT', '/api/leads/' + draggedId + '/stage', { stage: newStage }).then(function () {
+          toast('Moved to ' + newStage + '.');
+          route('leads', {});
+        }).catch(function (err) {
+          toast((err && err.details && err.details[0]) || 'Could not move this lead.', true);
+        });
+      });
+    });
   }
 
   // Accounts is the consolidated, cross-time view: one row per company, with
@@ -355,8 +768,7 @@ switch (currentView.view) {
       var html = '<div class="view-head"><div><p class="view-kicker">' + accts.length + ' account' + (accts.length === 1 ? '' : 's') + ' · ' + totalLeads + ' lead' + (totalLeads === 1 ? '' : 's') + '</p>' +
         '<h1 class="view-title">Accounts</h1>' +
         '<p class="view-sub">Every company ' + (isAdmin() ? 'your team works' : 'you work') + ' with, in one place. Open an account to see its leads and everything won from it — leads for the same company are grouped here automatically.</p></div>' +
-        '<div style="display:flex;gap:10px">' +
-        (isAdmin() ? '<button class="btn btn-ghost" id="btn-export-pdf">⎙ Export PDF</button>' : '') +
+        (isAdmin() ? '<button class="btn btn-ghost" id="btn-export-csv">⬇ Export CSV</button><button class="btn btn-ghost" id="btn-export-pdf">⎙ Export PDF</button>' : '') +
         '<button class="btn btn-primary" data-nav="form">+ New Lead</button></div></div>';
 
       html += '<div class="hl-bar">' +
@@ -1090,7 +1502,7 @@ switch (currentView.view) {
       '<div class="field"><label>Target Account Name <span class="req">*</span></label>' +
       '<input type="text" id="f-as-account" list="as-account-list" value="' + esc(f.account_name || '') + '" placeholder="Start typing a company name…" autocomplete="off">' +
       '<datalist id="as-account-list">' + lastAccountNames.map(function (a) { return '<option value="' + esc(a.name) + '">'; }).join('') + '</datalist>' +
-      '<div class="hint">Pick an existing account, or type a new company name to create one.</div></div>' +
+              '<div class="hint" id="as-account-hint">Pick an existing account, or type a new company name to create one.</div></div>' +
       '<div class="field-row">' +
       salesmanSelectHtml('as-salesman', 'Assign To Salesman', f.salesman_id) +
       fieldHtml('as-date', 'Target Date', f.target_date ? String(f.target_date).slice(0, 10) : '', false, 'date') +
@@ -1114,6 +1526,7 @@ switch (currentView.view) {
       slot.innerHTML = assignmentFormHtml(editing);
       document.getElementById('assignment-form').addEventListener('submit', submitAssignmentForm);
       document.getElementById('assignment-form-cancel').addEventListener('click', function () { slot.innerHTML = ''; });
+      wireAccountHint('f-as-account', 'as-account-hint', 'assignment');
     });
   }
 
@@ -1207,6 +1620,7 @@ switch (currentView.view) {
   var deleteArmed = null;
 
   function wireView() {
+    wireTrendChart();
     document.querySelectorAll('[data-nav]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var view = btn.getAttribute('data-nav');
@@ -1335,6 +1749,13 @@ switch (currentView.view) {
       window.open('/api/leads/export/pdf' + (qs.length ? '?' + qs.join('&') : ''), '_blank');
     });
 
+    var exportCsvBtn = document.getElementById('btn-export-csv');
+    if (exportCsvBtn) exportCsvBtn.addEventListener('click', function () {
+      var qs = [];
+      if (salesmanFilter) qs.push('salesman_id=' + encodeURIComponent(salesmanFilter));
+      window.open('/api/leads/export/csv' + (qs.length ? '?' + qs.join('&') : ''));
+    });
+
     document.querySelectorAll('[data-toggle-acct]').forEach(function (row) {
       row.addEventListener('click', function () {
         var id = row.getAttribute('data-toggle-acct');
@@ -1376,25 +1797,7 @@ switch (currentView.view) {
       });
     });
 
-    var acctField = document.getElementById('f-account');
-    if (acctField) acctField.addEventListener('input', function () {
-      var hint = document.getElementById('account-hint');
-      if (!hint) return;
-      var v = acctField.value.trim();
-      if (!v) {
-        hint.textContent = 'Pick an existing account, or type a new company name to create one.';
-        hint.className = 'hint';
-        return;
-      }
-      var match = lastAccountNames.filter(function (a) { return a.name.toLowerCase() === v.toLowerCase(); })[0];
-      if (match) {
-        hint.textContent = 'Matches existing account — this lead will be added under ' + match.name + '.';
-        hint.className = 'hint';
-      } else {
-        hint.textContent = 'New account "' + v + '" will be created.';
-        hint.className = 'hint new';
-      }
-    });
+    wireAccountHint('f-account', 'account-hint', 'lead');
 
     var addLostBtn = document.getElementById('btn-add-lost');
     if (addLostBtn) addLostBtn.addEventListener('click', function () { openLostForm(null); });
@@ -1535,6 +1938,27 @@ switch (currentView.view) {
     if (qSalesmanArchive) qSalesmanArchive.addEventListener('change', function () { salesmanFilter = qSalesmanArchive.value; render(); });
     var bsPeriod = document.getElementById('bs-period');
     if (bsPeriod) bsPeriod.addEventListener('change', function () { bySalesmanPeriod = bsPeriod.value; render(); });
+
+    var qLeadsSearch = document.getElementById('q-leads-search');
+    if (qLeadsSearch) qLeadsSearch.addEventListener('input', function () { leadsFilter.q = qLeadsSearch.value; route('leads'); });
+    var qLeadsStage = document.getElementById('q-leads-stage');
+    if (qLeadsStage) qLeadsStage.addEventListener('change', function () { leadsFilter.stage = qLeadsStage.value; route('leads'); });
+    var qLeadsOverdue = document.getElementById('q-leads-overdue');
+    if (qLeadsOverdue) qLeadsOverdue.addEventListener('change', function () { leadsFilter.overdueOnly = qLeadsOverdue.checked; route('leads'); });
+    var qLeadsSalesman = document.getElementById('q-leads-salesman');
+    if (qLeadsSalesman) qLeadsSalesman.addEventListener('change', function () { salesmanFilter = qLeadsSalesman.value; render(); });
+    document.querySelectorAll('[data-leads-mode]').forEach(function (btn) {
+      btn.addEventListener('click', function () { leadsViewMode = btn.getAttribute('data-leads-mode'); route('leads'); });
+    });
+    document.querySelectorAll('[data-leads-sort]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var key = btn.getAttribute('data-leads-sort');
+        if (leadsSort.key === key) leadsSort.dir = leadsSort.dir === 'asc' ? 'desc' : 'asc';
+        else { leadsSort.key = key; leadsSort.dir = 'asc'; }
+        route('leads');
+      });
+    });
+    wireLeadsBoard();
 
     // Dashboard "Performance by Salesman" names (admin only) — jump to that
     // salesman's panel on the By Salesman tab. Dashboard stats are always
