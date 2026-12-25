@@ -138,6 +138,22 @@ Run:
    ```
 Open `http://localhost:3000`.
 ---
+Running the automated tests (optional)
+The project has a test suite under `tests/` covering login, access
+control (a salesman never sees someone else's records), the core lead/
+account/assignment flows, and notification history. It runs against
+its own throwaway database — never the one `.env` points at — so it's
+safe to run any time.
+Create a second, empty database: `createdb yjcrm_test`
+Run:
+```bash
+   npm test
+   ```
+This applies the schema to `yjcrm_test` automatically, then runs the
+suite. A GitHub Actions workflow (`.github/workflows/ci.yml`) runs the
+same thing on every push and pull request against a throwaway Postgres
+container — that's what the green/red check mark on a PR means.
+---
 What's different from the old artifact-based CRM
 Real accounts: everyone signs in with their own name and password —
 there's no separate "invite this email as an Editor" step, and no risk
