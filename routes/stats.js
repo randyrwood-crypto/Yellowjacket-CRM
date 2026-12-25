@@ -16,6 +16,56 @@ function isAdmin(req) {
   return req.session.user.role === 'admin';
 }
 
+// Last `count` periods as 'YYYY-MM' strings, oldest first, ending on the
+// current month — the x-axis for the trend chart below.
+function recentPeriods(count) {
+  const out = [];
+  const d = new Date();
+  d.setDate(1); // avoid month-length skew when stepping back
+  for (let i = count - 1; i >= 0; i--) {
+    const p = new Date(d.getFullYear(), d.getMonth() - i, 1);
+    out.push(p.getFullYear() + '-' + String(p.getMonth() + 1).padStart(2, '0'));
+  }
+  return out;
+}
+
+// GET /api/stats/trend?months=6 — admin-only, company-wide pipeline value
+// and won total for each of the last N months (default 6, capped at 24).
+// Powers the Dashboard's trend chart; a salesman doesn't get this view —
+// same admin-only gating as "Performance by Salesman" below, since it's a
+// whole-company number, not something scoped to one person's own leads.
+router.get('/trend', async (req, res, next) => {
+  try {
+    if (!isAdmin(req)) return res.status(403).json({ error: 'admin_required' });
+    const months = Math.min(24, Math.max(2, Number(req.query.months) || 6));
+    const periods = recentPeriods(months);
+
+    const pipelineResult = await pool.query(
+      `SELECT period, coalesce(sum(deal_value),0)::numeric AS value, count(*)::int AS n
+       FROM leads WHERE period = ANY($1::text[]) GROUP BY period`,
+      [periods]
+    );
+    const wonResult = await pool.query(
+      `SELECT period, coalesce(sum(amount),0)::numeric AS value
+       FROM lead_wins WHERE period = ANY($1::text[]) GROUP BY period`,
+      [periods]
+    );
+    const pipelineByPeriod = Object.fromEntries(pipelineResult.rows.map((r) => [r.period, r]));
+    const wonByPeriod = Object.fromEntries(wonResult.rows.map((r) => [r.period, r.value]));
+
+    const trend = periods.map((period) => ({
+      period,
+      leadCount: (pipelineByPeriod[period] && pipelineByPeriod[period].n) || 0,
+      pipelineValue: (pipelineByPeriod[period] && pipelineByPeriod[period].value) || 0,
+      wonTotal: wonByPeriod[period] || 0,
+    }));
+
+    res.json({ trend });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/', async (req, res, next) => {
   try {
     const params = [currentPeriod()];
