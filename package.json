@@ -12,7 +12,7 @@
     "seed-admin": "node scripts/seed-admin.js",
     "seed-admin-env": "node scripts/seed-admin-from-env.js",
     "pretest": "DATABASE_URL=\"${DATABASE_URL:-postgresql://yjcrm:devpass@localhost:5432/yjcrm_test}\" node scripts/migrate.js",
-    "test": "DATABASE_URL=\"${DATABASE_URL:-postgresql://yjcrm:devpass@localhost:5432/yjcrm_test}\" node --test"
+    "test": "DATABASE_URL=\"${DATABASE_URL:-postgresql://yjcrm:devpass@localhost:5432/yjcrm_test}\" node --test --test-concurrency=1"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
