@@ -125,15 +125,22 @@ CREATE INDEX IF NOT EXISTS idx_assignments_account ON assignments(account_id);
 -- Deliberately NOT a read/unread flag — see routes/notifications.js — a
 -- notification is deleted the moment it's fetched for viewing, which is
 -- what makes it "disappear" once opened, as requested.
+-- read_at is nullable: NULL means unread (counted by the bell badge),
+-- set means read (still shown in the history panel, just no longer
+-- counted). Notifications are no longer deleted on fetch — see
+-- routes/notifications.js — so a user can scroll back through what they
+-- were told, not just see it once and lose it.
 CREATE TABLE IF NOT EXISTS notifications (
   id            SERIAL PRIMARY KEY,
   user_id       INTEGER NOT NULL REFERENCES users(id),
   type          TEXT NOT NULL,                      -- 'assignment_new' | 'assignment_response'
   assignment_id INTEGER REFERENCES assignments(id) ON DELETE CASCADE,
   message       TEXT NOT NULL,
+  read_at       TIMESTAMPTZ,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS lost_opportunities (
   id                      SERIAL PRIMARY KEY,

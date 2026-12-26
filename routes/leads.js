@@ -131,6 +131,54 @@ router.get('/periods', async (req, res, next) => {
   }
 });
 
+// Wraps a CSV field in quotes and escapes embedded quotes, only when the
+// value actually needs it (contains a comma, quote, or newline) — keeps
+// the common case readable while staying correct for the rare one.
+function csvField(value) {
+  const s = value === undefined || value === null ? '' : String(value);
+  if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
+// GET /api/leads/export/csv — admin-only, same period/salesman filter as
+// the Leads page and the PDF export above, but every column (not just the
+// PDF's printable subset) — for whoever wants to pivot or chart it in
+// Excel/Sheets rather than print it.
+router.get('/export/csv', async (req, res, next) => {
+  try {
+    if (!isAdmin(req)) return res.status(403).json({ error: 'admin_required' });
+    const { period, params, where } = buildListFilter(req);
+    const result = await pool.query(
+      `SELECT ${SELECT_COLS} ${FROM_JOIN} WHERE ${where} ORDER BY accounts.name ASC`,
+      params
+    );
+
+    const columns = [
+      ['lead_code', 'Lead ID'], ['company', 'Account'], ['contact', 'Contact'],
+      ['phone', 'Phone'], ['email', 'Email'], ['site', 'Site'], ['county', 'County'],
+      ['location', 'Location'], ['service_type', 'Service Type(s)'], ['stage', 'Stage'],
+      ['deal_value', 'Deal Value'], ['salesman_name', 'Salesman'],
+      ['last_contact', 'Last Contact'], ['next_follow_up', 'Next Follow-Up'],
+      ['won_to_date', 'Won To Date'], ['notes', 'Notes'], ['created_at', 'Created'],
+    ];
+    const lines = [columns.map((c) => csvField(c[1])).join(',')];
+    result.rows.forEach((l) => {
+      lines.push(columns.map(([key]) => {
+        let v = l[key];
+        if (key === 'service_type' && Array.isArray(v)) v = v.join('; ');
+        if ((key === 'created_at') && v) v = new Date(v).toISOString();
+        return csvField(v);
+      }).join(','));
+    });
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="yjcrm-leads-${period}.csv"`);
+    res.send(lines.join('\r\n'));
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/leads/export/pdf — admin-only, high-level printable PDF of the
 // leads currently in view (same period/salesman filter as the Leads page).
 router.get('/export/pdf', async (req, res, next) => {
@@ -461,6 +509,34 @@ router.put('/:id', async (req, res, next) => {
         req.params.id,
       ]
     );
+    let lead = await getLeadOr404(req, res);
+    await syncLostOpportunity(lead);
+    lead = await getLeadOr404(req, res);
+    res.json({ lead });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/leads/:id/stage — changes ONLY the stage column (plus the
+// Lost-Opportunity sync that stage change can trigger), leaving every
+// other field exactly as it was. Exists for the pipeline board's
+// drag-between-columns interaction: a drag knows the new stage and
+// nothing else about the lead, and re-sending the full record (as the
+// general-purpose PUT /:id above expects) would risk blanking out
+// fields the drag never touched. Same ownership rule as editing a lead.
+router.put('/:id/stage', async (req, res, next) => {
+  try {
+    const existing = await getLeadOr404(req, res);
+    if (!existing) return;
+    if (!isAdmin(req) && existing.salesman_id !== req.session.user.id) {
+      return res.status(403).json({ error: 'not_your_lead' });
+    }
+    const stage = (req.body || {}).stage;
+    if (!STAGES.includes(stage)) {
+      return res.status(400).json({ error: 'validation', details: ['Invalid stage.'] });
+    }
+    await pool.query(`UPDATE leads SET stage = $1, updated_at = now() WHERE id = $2`, [stage, req.params.id]);
     let lead = await getLeadOr404(req, res);
     await syncLostOpportunity(lead);
     lead = await getLeadOr404(req, res);
